@@ -4,6 +4,8 @@ import (
 	"flag"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"latest-yt/bot"
@@ -60,7 +62,8 @@ func main() {
 		log.Fatalf("Failed to start bot: %v", err)
 	}
 
-	log.Printf("Bot started! Checking for new videos every %v", *checkInterval)
-
-	select {}
+	log.Printf("Bot started! Checking for new videos every %v.  Press CTRL-C to exit.", *checkInterval)
+	sc := make(chan os.Signal, 1)
+	signal.Notify(sc, syscall.SIGINT, syscall.SIGTERM, os.Interrupt, os.Kill)
+	<-sc
 }

@@ -20,10 +20,28 @@ type Bot struct {
 	checkInterval time.Duration
 	stopChan      chan struct{}
 
-	queriesMu    sync.RWMutex
-	queriesCache map[string]map[string]*database.Query
-	rolesMu      sync.RWMutex
-	rolesCache   map[string]map[string]bool
+	queriesMu      sync.RWMutex
+	queriesCache   map[string]map[string]*database.Query
+	rolesMu        sync.RWMutex
+	rolesCache     map[string]map[string]bool
+	paginationMu   sync.RWMutex
+	paginationData map[string]*videoPaginationState
+	commandSyncMu  sync.Mutex
+	commandsSynced bool
+}
+
+const (
+	paginationPrevID = "yt_nav_prev"
+	paginationNextID = "yt_nav_next"
+)
+
+type videoPaginationState struct {
+	Videos      []youtube.Video
+	QueryText   string
+	SourceLabel string
+	Current     int
+	OwnerUserID string
+	CreatedAt   time.Time
 }
 
 func NewBot(token string, db *database.DB, youtubeService *youtube.Service, checkInterval time.Duration) (*Bot, error) {
@@ -33,13 +51,14 @@ func NewBot(token string, db *database.DB, youtubeService *youtube.Service, chec
 	}
 
 	bot := &Bot{
-		session:       session,
-		db:            db,
-		youtube:       youtubeService,
-		checkInterval: checkInterval,
-		stopChan:      make(chan struct{}),
-		queriesCache:  make(map[string]map[string]*database.Query),
-		rolesCache:    make(map[string]map[string]bool),
+		session:        session,
+		db:             db,
+		youtube:        youtubeService,
+		checkInterval:  checkInterval,
+		stopChan:       make(chan struct{}),
+		queriesCache:   make(map[string]map[string]*database.Query),
+		rolesCache:     make(map[string]map[string]bool),
+		paginationData: make(map[string]*videoPaginationState),
 	}
 
 	if err := bot.loadQueriesFromDB(); err != nil {
@@ -51,6 +70,7 @@ func NewBot(token string, db *database.DB, youtubeService *youtube.Service, chec
 
 	session.AddHandler(bot.onReady)
 	session.AddHandler(bot.onMessageCreate)
+	session.AddHandler(bot.onInteractionCreate)
 
 	session.Identify.Intents = discordgo.IntentsGuildMessages | discordgo.IntentsGuilds
 
@@ -61,8 +81,6 @@ func (b *Bot) Start() error {
 	if err := b.session.Open(); err != nil {
 		return fmt.Errorf("failed to open session: %w", err)
 	}
-
-	log.Println("Bot is running!")
 
 	go b.monitoringLoop()
 
@@ -77,8 +95,69 @@ func (b *Bot) Stop() error {
 func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 	log.Printf("Logged in as: %v#%v", s.State.User.Username, s.State.User.Discriminator)
 
-	commands := []*discordgo.ApplicationCommand{
+	if err := b.ensureCommandsSynced(s); err != nil {
+		log.Printf("Cannot sync slash commands: %v", err)
+	}
+}
+
+func (b *Bot) ensureCommandsSynced(s *discordgo.Session) error {
+	b.commandSyncMu.Lock()
+	if b.commandsSynced {
+		b.commandSyncMu.Unlock()
+		return nil
+	}
+	b.commandSyncMu.Unlock()
+
+	if err := b.syncApplicationCommands(s); err != nil {
+		return err
+	}
+
+	b.commandSyncMu.Lock()
+	b.commandsSynced = true
+	b.commandSyncMu.Unlock()
+	return nil
+}
+
+func (b *Bot) syncApplicationCommands(s *discordgo.Session) error {
+	desiredCommands := buildApplicationCommands()
+
+	existingCommands, err := s.ApplicationCommands(s.State.User.ID, "")
+	if err != nil {
+		return fmt.Errorf("failed to list existing commands: %w", err)
+	}
+
+	existingByName := make(map[string]*discordgo.ApplicationCommand, len(existingCommands))
+	for _, cmd := range existingCommands {
+		existingByName[cmd.Name] = cmd
+	}
+
+	for _, desired := range desiredCommands {
+		existing, exists := existingByName[desired.Name]
+		if !exists {
+			if _, err := s.ApplicationCommandCreate(s.State.User.ID, "", desired); err != nil {
+				return fmt.Errorf("failed to create command %s: %w", desired.Name, err)
+			}
+			log.Printf("Registered slash command: /%s", desired.Name)
+			continue
+		}
+
+		if applicationCommandEquivalent(existing, desired) {
+			continue
+		}
+
+		if _, err := s.ApplicationCommandEdit(s.State.User.ID, "", existing.ID, desired); err != nil {
+			return fmt.Errorf("failed to update command %s: %w", desired.Name, err)
+		}
+		log.Printf("Updated slash command: /%s", desired.Name)
+	}
+
+	return nil
+}
+
+func buildApplicationCommands() []*discordgo.ApplicationCommand {
+	return []*discordgo.ApplicationCommand{
 		{
+			Type:        discordgo.ChatApplicationCommand,
 			Name:        "addquery",
 			Description: "Add a new YouTube search query to monitor",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -97,6 +176,7 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 			},
 		},
 		{
+			Type:        discordgo.ChatApplicationCommand,
 			Name:        "removequery",
 			Description: "Remove a monitored YouTube search query",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -109,10 +189,12 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 			},
 		},
 		{
+			Type:        discordgo.ChatApplicationCommand,
 			Name:        "listqueries",
 			Description: "List all monitored queries for this server",
 		},
 		{
+			Type:        discordgo.ChatApplicationCommand,
 			Name:        "setrole",
 			Description: "Set a role that can use the bot (admin only)",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -125,6 +207,7 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 			},
 		},
 		{
+			Type:        discordgo.ChatApplicationCommand,
 			Name:        "removerole",
 			Description: "Remove a role from allowed roles (admin only)",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -137,6 +220,7 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 			},
 		},
 		{
+			Type:        discordgo.ChatApplicationCommand,
 			Name:        "search",
 			Description: "Search YouTube and return results ordered by date",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -149,21 +233,71 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 				{
 					Type:        discordgo.ApplicationCommandOptionInteger,
 					Name:        "limit",
-					Description: "Number of results (1-10)",
+					Description: "Number of results (1-50)",
 					Required:    false,
 				},
 			},
 		},
 	}
+}
 
-	for _, cmd := range commands {
-		_, err := s.ApplicationCommandCreate(s.State.User.ID, "", cmd)
-		if err != nil {
-			log.Printf("Cannot create command %v: %v", cmd.Name, err)
+func applicationCommandEquivalent(existing, desired *discordgo.ApplicationCommand) bool {
+	if existing == nil || desired == nil {
+		return existing == desired
+	}
+
+	if normalizeCommandType(existing.Type) != normalizeCommandType(desired.Type) {
+		return false
+	}
+	if existing.Name != desired.Name {
+		return false
+	}
+	if existing.Description != desired.Description {
+		return false
+	}
+	return applicationCommandOptionsEquivalent(existing.Options, desired.Options)
+}
+
+func normalizeCommandType(commandType discordgo.ApplicationCommandType) discordgo.ApplicationCommandType {
+	if commandType == 0 {
+		return discordgo.ChatApplicationCommand
+	}
+	return commandType
+}
+
+func applicationCommandOptionsEquivalent(existing, desired []*discordgo.ApplicationCommandOption) bool {
+	if len(existing) != len(desired) {
+		return false
+	}
+
+	for idx := range existing {
+		if !applicationCommandOptionEquivalent(existing[idx], desired[idx]) {
+			return false
 		}
 	}
 
-	s.AddHandler(b.onInteractionCreate)
+	return true
+}
+
+func applicationCommandOptionEquivalent(existing, desired *discordgo.ApplicationCommandOption) bool {
+	if existing == nil || desired == nil {
+		return existing == desired
+	}
+
+	if existing.Type != desired.Type {
+		return false
+	}
+	if existing.Name != desired.Name {
+		return false
+	}
+	if existing.Description != desired.Description {
+		return false
+	}
+	if existing.Required != desired.Required {
+		return false
+	}
+
+	return applicationCommandOptionsEquivalent(existing.Options, desired.Options)
 }
 
 func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
@@ -187,6 +321,15 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 }
 
 func (b *Bot) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i.Type == discordgo.InteractionMessageComponent {
+		b.handleVideoPaginationInteraction(s, i)
+		return
+	}
+
+	if i.Type != discordgo.InteractionApplicationCommand {
+		return
+	}
+
 	if i.ApplicationCommandData().Name == "" {
 		return
 	}
@@ -518,7 +661,7 @@ func (b *Bot) handleRemoveRole(s *discordgo.Session, i *discordgo.InteractionCre
 func (b *Bot) handleSearch(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	options := i.ApplicationCommandData().Options
 	var queryText string
-	limit := 5
+	limit := 50
 
 	for _, opt := range options {
 		switch opt.Name {
@@ -526,7 +669,7 @@ func (b *Bot) handleSearch(s *discordgo.Session, i *discordgo.InteractionCreate)
 			queryText = opt.StringValue()
 		case "limit":
 			limit = int(opt.IntValue())
-			if limit < 1 || limit > 10 {
+			if limit < 1 || limit > 50 {
 				limit = 5
 			}
 		}
@@ -562,28 +705,36 @@ func (b *Bot) handleSearch(s *discordgo.Session, i *discordgo.InteractionCreate)
 	if len(videos) == 0 {
 		s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
 			Content: "❌ No videos found.",
+			Flags:   discordgo.MessageFlagsEphemeral,
 		})
 		return
 	}
 
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf("🔍 **Search results for `%s` (sorted by date):**\n\n", queryText))
-
-	for idx, video := range videos {
-		builder.WriteString(fmt.Sprintf("%d. **%s**\n", idx+1, video.Title))
-		builder.WriteString(fmt.Sprintf("   👤 %s\n", video.ChannelName))
-		builder.WriteString(fmt.Sprintf("   📅 %s\n", video.PublishedAt.Format("January 2, 2006")))
-		builder.WriteString(fmt.Sprintf("   🔗 %s\n\n", video.URL))
+	ownerUserID := ""
+	if i.Member != nil && i.Member.User != nil {
+		ownerUserID = i.Member.User.ID
 	}
 
-	content := builder.String()
-	if len(content) > 2000 {
-		content = content[:1997] + "..."
+	state := &videoPaginationState{
+		Videos:      videos,
+		QueryText:   queryText,
+		SourceLabel: "Search Results",
+		Current:     0,
+		OwnerUserID: ownerUserID,
+		CreatedAt:   time.Now(),
 	}
 
-	s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
-		Content: content,
+	msg, err := s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+		Embeds:     []*discordgo.MessageEmbed{buildVideoEmbed(state)},
+		Components: buildPaginationComponents(state.Current, len(state.Videos)),
+		Flags:      discordgo.MessageFlagsEphemeral,
 	})
+	if err != nil {
+		log.Printf("Failed to send paginated search response for query '%s': %v", queryText, err)
+		return
+	}
+
+	b.storePaginationState(msg.ID, state)
 }
 
 func (b *Bot) monitoringLoop() {
@@ -613,7 +764,7 @@ func (b *Bot) checkForNewVideos() {
 	checkTime := time.Now()
 
 	for _, query := range allQueries {
-		videos, err := b.youtube.SearchVideos(query.QueryText, 10)
+		videos, err := b.youtube.SearchVideos(query.QueryText, 50)
 		if err != nil {
 			log.Printf("Error searching for query '%s': %v", query.QueryText, err)
 			continue
@@ -623,30 +774,32 @@ func (b *Bot) checkForNewVideos() {
 			continue
 		}
 
-		var cutoffTime time.Time
-		if query.LastCheckedAt != nil {
-			cutoffTime = *query.LastCheckedAt
-		}
-
 		var newVideos []youtube.Video
-		for _, video := range videos {
-			if query.LastVideoID != "" && video.ID == query.LastVideoID {
-				continue
+		if query.LastVideoID == "" {
+			newVideos = append(newVideos, videos...)
+		} else {
+			lastVideoIndex := -1
+			for idx, video := range videos {
+				if video.ID == query.LastVideoID {
+					lastVideoIndex = idx
+					break
+				}
 			}
 
-			if query.LastCheckedAt == nil || video.PublishedAt.After(cutoffTime) {
-				newVideos = append(newVideos, video)
+			if lastVideoIndex == -1 {
+				newVideos = append(newVideos, videos...)
+			} else if lastVideoIndex > 0 {
+				newVideos = append(newVideos, videos[:lastVideoIndex]...)
 			}
 		}
 
-		for i := len(newVideos) - 1; i >= 0; i-- {
-			video := newVideos[i]
-			err = b.sendVideoNotification(query.ChannelID, &video, query.QueryText)
+		if len(newVideos) > 0 {
+			err = b.sendPaginatedVideoNotification(query.ChannelID, newVideos, query.QueryText)
 			if err != nil {
 				log.Printf("Error sending notification for query '%s': %v", query.QueryText, err)
-				continue
+			} else {
+				log.Printf("Sent %d new videos for query '%s'", len(newVideos), query.QueryText)
 			}
-			log.Printf("Sent notification for new video: %s (query: %s, published: %s)", video.Title, query.QueryText, video.PublishedAt.Format("2006-01-02 15:04:05"))
 		}
 
 		if len(videos) > 0 {
@@ -722,10 +875,117 @@ func (b *Bot) loadRolesFromDB() error {
 	return nil
 }
 
-func (b *Bot) sendVideoNotification(channelID string, video *youtube.Video, queryText string) error {
+func (b *Bot) sendPaginatedVideoNotification(channelID string, videos []youtube.Video, queryText string) error {
+	if len(videos) == 0 {
+		return nil
+	}
+
+	state := &videoPaginationState{
+		Videos:      append([]youtube.Video(nil), videos...),
+		QueryText:   queryText,
+		SourceLabel: "Query Monitor",
+		Current:     0,
+		CreatedAt:   time.Now(),
+	}
+
+	msg, err := b.session.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
+		Content:    fmt.Sprintf("🔔 New videos for `%s`", queryText),
+		Embeds:     []*discordgo.MessageEmbed{buildVideoEmbed(state)},
+		Components: buildPaginationComponents(state.Current, len(state.Videos)),
+	})
+	if err != nil {
+		return err
+	}
+
+	b.storePaginationState(msg.ID, state)
+	return nil
+}
+
+func (b *Bot) handleVideoPaginationInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	component := i.MessageComponentData()
+	if component.CustomID != paginationPrevID && component.CustomID != paginationNextID {
+		return
+	}
+
+	if i.Message == nil {
+		return
+	}
+
+	b.paginationMu.Lock()
+	state, exists := b.paginationData[i.Message.ID]
+	if exists && time.Since(state.CreatedAt) > 24*time.Hour {
+		delete(b.paginationData, i.Message.ID)
+		exists = false
+	}
+	if exists && state.OwnerUserID != "" && i.Member != nil && i.Member.User != nil && i.Member.User.ID != state.OwnerUserID {
+		b.paginationMu.Unlock()
+		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: discordgo.InteractionResponseChannelMessageWithSource,
+			Data: &discordgo.InteractionResponseData{
+				Content: "❌ Only the user who ran this search can use these buttons.",
+				Flags:   discordgo.MessageFlagsEphemeral,
+			},
+		})
+		return
+	}
+	if !exists {
+		b.paginationMu.Unlock()
+		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: discordgo.InteractionResponseChannelMessageWithSource,
+			Data: &discordgo.InteractionResponseData{
+				Content: "❌ This video list expired. Run the command again.",
+				Flags:   discordgo.MessageFlagsEphemeral,
+			},
+		})
+		return
+	}
+
+	if component.CustomID == paginationPrevID && state.Current > 0 {
+		state.Current--
+	}
+	if component.CustomID == paginationNextID && state.Current < len(state.Videos)-1 {
+		state.Current++
+	}
+
+	embed := buildVideoEmbed(state)
+	components := buildPaginationComponents(state.Current, len(state.Videos))
+	b.paginationMu.Unlock()
+
+	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseUpdateMessage,
+		Data: &discordgo.InteractionResponseData{
+			Embeds:     []*discordgo.MessageEmbed{embed},
+			Components: components,
+		},
+	})
+}
+
+func (b *Bot) storePaginationState(messageID string, state *videoPaginationState) {
+	if messageID == "" || state == nil {
+		return
+	}
+
+	b.paginationMu.Lock()
+	defer b.paginationMu.Unlock()
+
+	now := time.Now()
+	for id, candidate := range b.paginationData {
+		if now.Sub(candidate.CreatedAt) > 24*time.Hour {
+			delete(b.paginationData, id)
+		}
+	}
+
+	b.paginationData[messageID] = state
+}
+
+func buildVideoEmbed(state *videoPaginationState) *discordgo.MessageEmbed {
+	video := state.Videos[state.Current]
 	description := video.Description
 	if len(description) > 1000 {
 		description = description[:1000] + "..."
+	}
+	if strings.TrimSpace(description) == "" {
+		description = "No description provided."
 	}
 
 	embed := &discordgo.MessageEmbed{
@@ -749,18 +1009,48 @@ func (b *Bot) sendVideoNotification(channelID string, video *youtube.Video, quer
 			},
 			{
 				Name:   "Query",
-				Value:  queryText,
+				Value:  state.QueryText,
 				Inline: false,
 			},
 		},
 		Timestamp: video.PublishedAt.Format(time.RFC3339),
 		Footer: &discordgo.MessageEmbedFooter{
-			Text: "YouTube Monitor",
+			Text: fmt.Sprintf("%s • Video %d/%d", state.SourceLabel, state.Current+1, len(state.Videos)),
 		},
 	}
 
-	_, err := b.session.ChannelMessageSendEmbed(channelID, embed)
-	return err
+	return embed
+}
+
+func buildPaginationComponents(currentIndex, total int) []discordgo.MessageComponent {
+	if total <= 1 {
+		return nil
+	}
+
+	return []discordgo.MessageComponent{
+		discordgo.ActionsRow{
+			Components: []discordgo.MessageComponent{
+				discordgo.Button{
+					CustomID: paginationPrevID,
+					Label:    "Previous",
+					Style:    discordgo.SecondaryButton,
+					Emoji: discordgo.ComponentEmoji{
+						Name: "⬅",
+					},
+					Disabled: currentIndex == 0,
+				},
+				discordgo.Button{
+					CustomID: paginationNextID,
+					Label:    "Next",
+					Style:    discordgo.SecondaryButton,
+					Emoji: discordgo.ComponentEmoji{
+						Name: "➡",
+					},
+					Disabled: currentIndex >= total-1,
+				},
+			},
+		},
+	}
 }
 
 func formatTime(t time.Time) string {
